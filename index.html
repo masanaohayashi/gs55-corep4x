@@ -109,9 +109,16 @@ async function write(files) {
     await loader.writeFlash({ fileArray: files, flashMode: "keep", flashFreq: "keep", flashSize: "keep",
       eraseAll: false, compress: true,
       reportProgress: (i, written) => { done[i] = written; $("progress").value = done.reduce((a, b) => a + b, 0) / total; } });
-    await loader.after("hard_reset");
+    // Restart into the app and let go of the port. esptool-js's own hard reset
+    // leaves DTR (BOOT) as it was, and the chip came back up in download mode.
+    const transport = loader.transport;
+    await transport.setDTR(false);
+    await transport.setRTS(true);
+    await new Promise((done) => setTimeout(done, 100));
+    await transport.setRTS(false);
+    await transport.disconnect();
     log("書き込みました。本体が再起動します。", "ok");
-    loader = null;  // the port is reset: connect again for the next step
+    loader = null;  // the port is closed: connect again for the next step
     $("chip").textContent = "";
   } catch (e) {
     log("書き込みに失敗しました: " + e.message, "ng");
