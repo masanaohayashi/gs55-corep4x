@@ -1,0 +1,175 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>GS-55 for CoreP4X 書き込み</title>
+<style>
+  body { font: 15px/1.6 system-ui, sans-serif; background: #3a4451; color: #fff; margin: 0; }
+  main { max-width: 640px; margin: 0 auto; padding: 24px 16px 48px; }
+  h1 { font: bold 20px ui-monospace, monospace; background: #000; display: inline-block; padding: 2px 12px; }
+  section { background: #000; border: 1px solid #515d6d; padding: 12px 16px; margin: 16px 0; }
+  h2 { font-size: 16px; margin: 0 0 8px; }
+  p, li { color: #d5dae0; }
+  button { font: inherit; color: #fff; background: #303338; border: 1px solid #515d6d; padding: 6px 16px; cursor: pointer; }
+  button:disabled { opacity: .4; cursor: default; }
+  progress { width: 100%; }
+  #log { font: 12px ui-monospace, monospace; color: #a9b0ba; white-space: pre-wrap; max-height: 200px; overflow: auto; }
+  .ok { color: #8fd18f; } .ng { color: #ff8f8f; }
+</style>
+</head>
+<body>
+<main>
+<h1>GS-55 / CoreP4X</h1>
+<p>Chrome か Edge で開いてください（Web Serial を使います）。CoreP4X の Debug / USB Device 側の USB-C をこのパソコンにつなぎます。</p>
+
+<section>
+  <h2>1. 接続</h2>
+  <button id="connect">CoreP4X に接続</button> <span id="chip"></span>
+</section>
+
+<section>
+  <h2>2. ファームウェアを書き込む</h2>
+  <p>本体の曲（保存領域）と ROM はそのまま残ります。BLE-MIDI 用のサブ CPU（C6）のファームウェアも一緒に書き込み、初回の起動時に本体が C6 へ送ります（数十秒かかり、一度再起動します）。</p>
+  <button id="firmware" disabled>書き込む</button>
+</section>
+
+<section>
+  <h2>3. ROM を入れる</h2>
+  <p>ROM はこのファームウェアに含まれていません。お持ちの SC-55（バージョン 1.21）から吸い出した次の 5 つを用意してください。ほかのバージョンの ROM では動きません。</p>
+  <ul>
+    <li>プログラム ROM：R15199778（32 KB、CPU 内蔵）と R15209363（256 KB）</li>
+    <li>波形 ROM：R15209276、R15209277、R15209281（各 1 MB）</li>
+  </ul>
+  <p>ファイル名は問いません。中身（SHA-256）で見分けます。入れ方は次のどれかです。</p>
+  <ul>
+    <li><b>このページから本体に書き込む</b>：下で 5 つを選んで「ROM を書き込む」を押します。ROM はこのパソコンから外には送られません。</li>
+    <li><b>microSD カードに入れる</b>：カードに ROMs フォルダを作って 5 つを入れ、本体に差して起動します（FAT32、フォルダ名の大文字小文字は問いません。中のフォルダも探します）。</li>
+    <li><b>本体のドライブに入れる</b>：すでに動いている本体なら、画面をタップして出るメニューの USB DRIVE で本体がドライブとして見えます。その ROMs フォルダに入れても使えます。</li>
+  </ul>
+  <p>起動のたびに、microSD カード、本体のドライブ、書き込んだ ROM の順に探します。見つからないときは画面に「No SC-55 ROMs」と出ます。</p>
+  <input type="file" id="romFiles" multiple>
+  <ul id="romList"></ul>
+  <button id="roms" disabled>ROM を書き込む</button>
+</section>
+
+<section>
+  <progress id="progress" max="1" value="0"></progress>
+  <div id="log"></div>
+</section>
+
+<p>このファームウェアに含まれるオープンソースのソフトウェアとフォントのライセンスは <a href="NOTICES.txt" style="color:#d5dae0">NOTICES.txt</a> にあります。Roland、SC-55 は Roland Corporation の商標です。GS-55 は Roland Corporation とは関係がありません。</p>
+</main>
+
+<script type="module">
+import { ESPLoader, Transport } from "https://unpkg.com/esptool-js@0.7.1/bundle.js";
+
+// The same parts and digests as tools/pack_roms.py and the engine's sc55_rom_set.h.
+const parts = [
+  ["プログラム ROM (R15199778)", "7e1bacd1d7c62ed66e465ba05597dcd60dfc13fc23de0287fdbce6cf906c6544"],
+  ["プログラム ROM 2 (R15209363)", "effc6132d68f7e300aaef915ccdd08aba93606c22d23e580daf9ea6617913af1"],
+  ["波形 ROM A (R15209276)", "5655509a531804f97ea2d7ef05b8fec20ebf46216b389a84c44169257a4d2007"],
+  ["波形 ROM B (R15209277)", "c655b159792d999b90df9e4fa782cf56411ba1eaa0bb3ac2bdaf09e1391006b1"],
+  ["波形 ROM C (R15209281)", "334b2d16be3c2362210fdbec1c866ad58badeb0f84fd9bf5d0ac599baf077cc2"],
+];
+const romsAddress = 0x610000;  // the 'roms' partition (partitions.csv)
+const firmware = [  // build/flasher_args.json, without the storage image
+  ["firmware/bootloader.bin", 0x2000],
+  ["firmware/partition-table.bin", 0x8000],
+  ["firmware/gs55_p4.bin", 0x10000],
+  // The C6's BLE-MIDI firmware, after the app in the factory partition
+  // (c6ImageOffset in main.cpp). The P4 sends it on to the C6 at startup.
+  ["firmware/gs55_c6.bin", 0x480000],
+];
+
+const $ = (id) => document.getElementById(id);
+const log = (text, cls) => { const line = document.createElement("div"); line.textContent = text; if (cls) line.className = cls; $("log").append(line); $("log").scrollTop = 1e9; };
+let loader = null, packedRoms = null;
+
+if (!("serial" in navigator)) log("このブラウザは Web Serial に対応していません。Chrome か Edge で開いてください。", "ng");
+
+$("connect").onclick = async () => {
+  try {
+    const port = await navigator.serial.requestPort();
+    const transport = new Transport(port, true);
+    loader = new ESPLoader({ transport, baudrate: 921600,
+      terminal: { clean() {}, writeLine: (t) => log(t), write: (t) => log(t) } });
+    $("chip").textContent = await loader.main();
+    $("firmware").disabled = false;
+    $("roms").disabled = packedRoms === null;
+    log("接続しました", "ok");
+  } catch (e) { log("接続できません: " + e.message, "ng"); }
+};
+
+async function write(files) {
+  $("firmware").disabled = $("roms").disabled = true;
+  try {
+    const total = files.reduce((n, f) => n + f.data.length, 0);
+    const done = files.map(() => 0);
+    await loader.writeFlash({ fileArray: files, flashMode: "keep", flashFreq: "keep", flashSize: "keep",
+      eraseAll: false, compress: true,
+      reportProgress: (i, written) => { done[i] = written; $("progress").value = done.reduce((a, b) => a + b, 0) / total; } });
+    await loader.after("hard_reset");
+    log("書き込みました。本体が再起動します。", "ok");
+    loader = null;  // the port is reset: connect again for the next step
+    $("chip").textContent = "";
+  } catch (e) {
+    log("書き込みに失敗しました: " + e.message, "ng");
+    $("firmware").disabled = false;
+    $("roms").disabled = packedRoms === null;
+  }
+}
+
+$("firmware").onclick = async () => {
+  try {
+    const files = [];
+    for (const [path, address] of firmware) {
+      const response = await fetch(path);
+      if (!response.ok) throw new Error(path + " がありません");
+      files.push({ data: new Uint8Array(await response.arrayBuffer()), address });
+    }
+    await write(files);
+  } catch (e) { log(e.message, "ng"); }
+};
+
+const hex = (buffer) => [...new Uint8Array(buffer)].map((b) => b.toString(16).padStart(2, "0")).join("");
+
+$("romFiles").onchange = async () => {
+  const found = new Array(parts.length).fill(null);
+  for (const file of $("romFiles").files) {
+    if (file.size > 4 << 20) continue;
+    const data = new Uint8Array(await file.arrayBuffer());
+    const digest = hex(await crypto.subtle.digest("SHA-256", data));
+    const i = parts.findIndex(([, d]) => d === digest);
+    if (i >= 0) found[i] = data;
+  }
+  $("romList").replaceChildren(...parts.map(([name], i) => {
+    const li = document.createElement("li");
+    li.textContent = (found[i] ? "✓ " : "✗ ") + name;
+    li.className = found[i] ? "ok" : "ng";
+    return li;
+  }));
+  packedRoms = found.every(Boolean) ? pack(found) : null;
+  $("roms").disabled = loader === null || packedRoms === null;
+};
+
+// tools/pack_roms.py's format: "GS55ROM1", 5 x (offset, size) little-endian u32, then the parts.
+function pack(blobs) {
+  const header = 8 + 8 * blobs.length;
+  const out = new Uint8Array(header + blobs.reduce((n, b) => n + b.length, 0));
+  const view = new DataView(out.buffer);
+  out.set(new TextEncoder().encode("GS55ROM1"));
+  let offset = header;
+  blobs.forEach((b, i) => {
+    view.setUint32(8 + 8 * i, offset, true);
+    view.setUint32(12 + 8 * i, b.length, true);
+    out.set(b, offset);
+    offset += b.length;
+  });
+  return out;
+}
+
+$("roms").onclick = () => write([{ data: packedRoms, address: romsAddress }]);
+</script>
+</body>
+</html>
