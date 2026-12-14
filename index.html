@@ -117,7 +117,7 @@ async function write(files) {
     await new Promise((done) => setTimeout(done, 100));
     await transport.setRTS(false);
     await transport.disconnect();
-    log("書き込みました。本体が再起動します。", "ok");
+    log("書き込みました。本体が再起動します。続けて書き込むときは、もう一度「CoreP4X に接続」を押してください。", "ok");
     loader = null;  // the port is closed: connect again for the next step
     $("chip").textContent = "";
   } catch (e) {
@@ -158,6 +158,7 @@ $("romFiles").onchange = async () => {
   }));
   packedRoms = found.every(Boolean) ? pack(found) : null;
   $("roms").disabled = loader === null || packedRoms === null;
+  if (packedRoms !== null && loader === null) log("ROM がそろいました。「CoreP4X に接続」を押すと書き込めます。");
 };
 
 // tools/pack_roms.py's format: "GS55ROM1", 5 x (offset, size) little-endian u32, then the parts.
